@@ -239,6 +239,7 @@ class BatchPrefetcher:
         with torch.cuda.stream(self.stream):
             x, _, _ = outer_mesh.sampler.sample(self.cfg.train.sample_size)  # (points, barycentrics, face_idx)
             ds = sample_uniform_directions(x.shape[0], self.cfg.device)
+            x = x - ds * eps
             return generate_segments(outer_mesh, inner_mesh, fine_mesh, x, ds)
 
     def hand_over(self, batch):
@@ -352,6 +353,7 @@ def train_model(cfg, fine_mesh, outer_mesh, inner_mesh, model, averaged_model, o
     next_batch = prefetcher.prepare() if step < cfg.train.epochs else None
     pending_log = None  # previous epoch's tensorboard scalars, written one epoch late
     pinned_vals = [torch.empty(5, dtype=torch.float32, pin_memory=True) for _ in range(2)]
+    scaler = torch.amp.GradScaler(cfg.device)
 
     progress = tqdm(range(step, cfg.train.epochs))
     for epoch in progress:
@@ -361,8 +363,9 @@ def train_model(cfg, fine_mesh, outer_mesh, inner_mesh, model, averaged_model, o
             cfg, model, inner_mesh, batch, log_baseline=(epoch == step))
 
         optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+        scaler.scale(loss).backward()
+        #optimizer.step()
+        scaler.step(optimizer)
         if cfg.train.use_averaged_model in ['EMA', 'SWA']:
             averaged_model.update_parameters(model)
         else:
@@ -370,6 +373,7 @@ def train_model(cfg, fine_mesh, outer_mesh, inner_mesh, model, averaged_model, o
         if cfg.train.use_averaged_model == 'SWA':
             swa_scheduler.step()
         scheduler.step()
+        scaler.update()
 
         # everything above is queued asynchronously; build the next batch on the
         # side stream while the GPU executes this step
